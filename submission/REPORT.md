@@ -5,7 +5,7 @@
 | Mục | Ghi nhận |
 |---|---|
 | Mode và model thực dùng | _(điền)_ |
-| Lý do chọn ngưỡng trước val | _(điền)_ |
+| Lý do chọn ngưỡng trước val | Dùng bộ ngưỡng chuẩn trong khoảng cho phép: min_net_gain=4 (+10 pp trên 40 cặp) để đảm bảo cải thiện rõ rệt, max_broken=2 và max_protected_broken=0 để tránh tăng che lấp hồi quy và bảo vệ nhóm protected, max_critical=0 và smoke_required=3 để đảm bảo an toàn vận hành, max_token_increase_pct=20 để ngăn nhồi context như brute force, require_significance=false với alpha=0.10 (luôn báo cáo p và CI)|
 | Có dùng ứng viên mẫu hoặc sửa tay không | _(điền)_ |
 
 ## Bảng từ bằng chứng

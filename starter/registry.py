@@ -1,10 +1,15 @@
+import json
+import shutil
+import tempfile
 from pathlib import Path
 
+from harness.contracts import atomic_text, file_hash, read_json, tree_hash, write_json
 # Giữ nguyên tên smoke ở mức module: test thay hàm này bằng bản giả.
 # Cho sẵn thêm: harness.registry_ops.snapshot(registry_dir, version) kiểm schema
 # state, checksum memory và manifest <version>.sha256.json; harness.contracts có
 # file_hash, tree_hash, write_json, atomic_text; tools.lock có verify.
-from harness.registry_ops import ReleaseBlocked, smoke, smoke_label
+from harness.registry_ops import ReleaseBlocked, smoke, smoke_label, snapshot
+from tools import lock as lock_tools
 
 
 def release(version: str, gate_report: Path, lock: Path, approve: bool) -> dict:
@@ -29,7 +34,62 @@ def release(version: str, gate_report: Path, lock: Path, approve: bool) -> dict:
 
     Xem docs/GUIDE.md § CP5, docs/CONTRACTS.md § Registry.
     """
-    raise NotImplementedError("TODO T5: release")
+    if approve is not True or version != "v1":
+        raise ReleaseBlocked("Phải duyệt tường minh (approve=True) và version='v1'")
+
+    lock_path = Path(lock)
+    gate_path = Path(gate_report)
+    workspace = lock_path.parent.parent
+    registry = workspace / "versions"
+
+    try:
+        locked = lock_tools.verify(workspace, lock_path)
+        report = read_json(gate_path)
+        expected_lock_hash = file_hash(lock_path)
+    except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError) as exc:
+        raise ReleaseBlocked(f"Không xác minh được lock hoặc biên bản gate: {exc}") from exc
+
+    if (
+        report.get("decision") != "ACCEPT"
+        or report.get("exit_code") != 0
+        or report.get("lock_hash") != expected_lock_hash
+        or report.get("cand_hash") != locked.get("cand_hash")
+        or report.get("prereg_hash") != locked.get("prereg_hash")
+    ):
+        raise ReleaseBlocked("Biên bản gate không đạt ACCEPT hoặc không khớp khóa")
+
+    cand_src = workspace / "candidates" / locked["candidate"]
+    if not cand_src.is_dir():
+        raise ReleaseBlocked(f"Thiếu thư mục ứng viên: {cand_src}")
+
+    with tempfile.TemporaryDirectory() as tmp:
+        staged = Path(tmp) / "v1"
+        shutil.copytree(cand_src, staged)
+        state_path = staged / "state.json"
+        mem_path = staged / "memory.jsonl"
+        try:
+            state = read_json(state_path)
+            state["memory_sha256"] = file_hash(mem_path)
+        except (OSError, ValueError, TypeError, json.JSONDecodeError) as exc:
+            raise ReleaseBlocked(f"Lỗi cập nhật state.json: {exc}") from exc
+        write_json(state_path, state)
+
+        smoke_res = smoke(staged, workspace)
+        if smoke_res != {"passed": 3, "total": 3}:
+            raise ReleaseBlocked(f"Smoke không đạt: {smoke_label(smoke_res)}")
+
+        snap_hash = tree_hash(staged)
+        dest = registry / "v1"
+        if dest.exists():
+            if tree_hash(dest) != snap_hash:
+                raise ReleaseBlocked("versions/v1 đã tồn tại với nội dung khác")
+        else:
+            shutil.copytree(staged, dest)
+
+        write_json(registry / "v1.sha256.json", {"snapshot_hash": snap_hash})
+        atomic_text(registry / "ACTIVE", "v1\n")
+
+    return {"active": "v1", "smoke": smoke_label(smoke_res), "snapshot_hash": snap_hash}
 
 
 def rollback(to: str, registry_dir: Path) -> dict:
@@ -46,4 +106,21 @@ def rollback(to: str, registry_dir: Path) -> dict:
 
     Xem docs/GUIDE.md § CP5, docs/CONTRACTS.md § Registry.
     """
-    raise NotImplementedError("TODO T5: rollback")
+    registry_dir = Path(registry_dir)
+    path, state = snapshot(registry_dir, to)
+    smoke_res = smoke(path)
+    if smoke_res != {"passed": 3, "total": 3}:
+        raise ReleaseBlocked(f"Smoke không đạt khi rollback: {smoke_label(smoke_res)}")
+
+    active_file = registry_dir / "ACTIVE"
+    current = active_file.read_text(encoding="utf-8").strip() if active_file.is_file() else ""
+    if current != to:
+        atomic_text(active_file, f"{to}\n")
+
+    return {
+        "active": to,
+        "smoke": smoke_label(smoke_res),
+        "state_restored": True,
+        "state_sha256": file_hash(path / "state.json"),
+        "memory_sha256": state["memory_sha256"],
+    }
